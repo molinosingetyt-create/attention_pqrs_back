@@ -20,19 +20,26 @@ class StoredFile:
     size: int
 
 
-ALLOWED_EXTENSIONS = {
-    ".jpg", ".jpeg", ".png", ".gif", ".webp",
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+
+ALLOWED_EXTENSIONS = IMAGE_EXTENSIONS | {
     ".pdf", ".doc", ".docx", ".xls", ".xlsx",
     ".txt", ".csv", ".zip",
 }
 
 
 def _validate(file: UploadFile, size: int) -> None:
+    nombre = file.filename or "archivo"
+    if size == 0:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"El archivo '{nombre}' está vacío.",
+        )
     max_bytes = settings.MAX_UPLOAD_MB * 1024 * 1024
     if size > max_bytes:
         raise HTTPException(
             status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            f"El archivo supera el tamaño máximo de {settings.MAX_UPLOAD_MB} MB.",
+            f"El archivo '{nombre}' supera el tamaño máximo de {settings.MAX_UPLOAD_MB} MB.",
         )
     ext = Path(file.filename or "").suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
@@ -42,16 +49,55 @@ def _validate(file: UploadFile, size: int) -> None:
         )
 
 
-async def save_upload(file: UploadFile, folder: str = "evidencias") -> StoredFile:
+async def read_and_validate(file: UploadFile) -> bytes:
+    """Lee el archivo y valida tamaño/extensión sin almacenarlo."""
     content = await file.read()
+    _validate(file, len(content))
+    return content
+
+
+def store_content(content: bytes, file: UploadFile, folder: str) -> StoredFile:
+    """Almacena un contenido ya validado con `read_and_validate`."""
     size = len(content)
-    _validate(file, size)
-
     safe_name = f"{uuid.uuid4().hex}{Path(file.filename or '').suffix.lower()}"
-
     if settings.STORAGE_BACKEND == "s3":
         return _save_s3(content, safe_name, file, folder, size)
     return _save_local(content, safe_name, file, folder, size)
+
+
+async def save_upload(file: UploadFile, folder: str = "evidencias") -> StoredFile:
+    content = await read_and_validate(file)
+    return store_content(content, file, folder)
+
+
+def delete_stored(url: str) -> None:
+    """Elimina un archivo almacenado (local o S3). Nunca lanza excepción."""
+    try:
+        if settings.STORAGE_BACKEND == "s3":
+            import boto3
+
+            prefix = f"https://{settings.S3_BUCKET}.s3.{settings.S3_REGION}.amazonaws.com/"
+            if not url.startswith(prefix):
+                return
+            s3 = boto3.client(
+                "s3",
+                region_name=settings.S3_REGION,
+                aws_access_key_id=settings.AWS_ACCESS_KEY_ID or None,
+                aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY or None,
+            )
+            s3.delete_object(Bucket=settings.S3_BUCKET, Key=url[len(prefix):])
+            logger.info(f"Archivo eliminado de S3: {url}")
+            return
+        if not url.startswith("/uploads/"):
+            return
+        base = Path(settings.UPLOAD_DIR).resolve()
+        path = (base / url[len("/uploads/"):]).resolve()
+        if base not in path.parents:
+            return
+        path.unlink(missing_ok=True)
+        logger.info(f"Archivo eliminado en local: {path}")
+    except Exception as e:  # pragma: no cover
+        logger.warning(f"No se pudo eliminar el archivo {url}: {e}")
 
 
 def _save_local(content: bytes, safe_name: str, file: UploadFile, folder: str, size: int) -> StoredFile:

@@ -1,8 +1,11 @@
+import json
 from datetime import datetime
 from io import BytesIO
 
-from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -51,6 +54,60 @@ def crear_pqrs(
     actor: Usuario = Depends(get_current_user),
 ):
     pqrs = pqrs_service.create_pqrs(db, data, actor)
+    return _to_detail(pqrs)
+
+
+@router.post(
+    "/con-evidencias",
+    response_model=PQRSDetail,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(Permiso.PQRS_CREAR))],
+)
+async def crear_pqrs_con_evidencias(
+    data: str = Form(..., description="JSON con los datos de PQRSCreate."),
+    fotos: list[UploadFile] = File(default=[]),
+    fotos_meta: str = Form(
+        "[]",
+        description='JSON: [{"producto_index": 0, "tipo": "NO_CONFORMIDAD"}, ...] en el mismo orden que `fotos`.',
+    ),
+    db: Session = Depends(get_db),
+    actor: Usuario = Depends(get_current_user),
+):
+    """Crea la PQRS junto con las fotos obligatorias de sus productos.
+
+    Todo o nada: si falta una foto obligatoria, alguna no es válida o falla su
+    almacenamiento, no se crea la PQRS y se eliminan las fotos ya guardadas.
+    """
+    try:
+        payload = PQRSCreate.model_validate_json(data)
+    except ValidationError as e:
+        raise RequestValidationError(e.errors(include_url=False))
+
+    try:
+        meta = json.loads(fotos_meta)
+        if not isinstance(meta, list):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "fotos_meta no es un JSON válido.")
+    if len(meta) != len(fotos):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "La cantidad de fotos no coincide con su descripción (fotos_meta).",
+        )
+
+    nuevas: list[pqrs_service.FotoCreacion] = []
+    for item, file in zip(meta, fotos):
+        try:
+            idx = int(item["producto_index"])
+            tipo = TipoEvidencia(item["tipo"])
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "fotos_meta tiene un elemento inválido.")
+        content = await storage_service.read_and_validate(file)
+        nuevas.append(
+            pqrs_service.FotoCreacion(producto_index=idx, tipo=tipo, file=file, content=content)
+        )
+
+    pqrs = pqrs_service.create_pqrs_con_evidencias(db, payload, nuevas, actor)
     return _to_detail(pqrs)
 
 
@@ -310,17 +367,22 @@ async def subir_evidencia(
     stored = await storage_service.save_upload(
         file, folder=f"pqrs/{pqrs_id}/productos/{producto_pqrs_id}"
     )
-    ev = pqrs_service.add_evidencia(
-        db,
-        pqrs_id=pqrs_id,
-        archivo_url=stored.url,
-        nombre_original=stored.original_name,
-        content_type=stored.content_type,
-        producto_pqrs_id=producto_pqrs_id,
-        tipo=tipo,
-        actor=actor,
-        carga_inicial=carga_inicial,
-    )
+    try:
+        ev = pqrs_service.add_evidencia(
+            db,
+            pqrs_id=pqrs_id,
+            archivo_url=stored.url,
+            nombre_original=stored.original_name,
+            content_type=stored.content_type,
+            producto_pqrs_id=producto_pqrs_id,
+            tipo=tipo,
+            actor=actor,
+            carga_inicial=carga_inicial,
+        )
+    except Exception:
+        # No dejar archivos huérfanos si la evidencia no se registró.
+        storage_service.delete_stored(stored.url)
+        raise
     return EvidenciaOut.model_validate(ev)
 
 

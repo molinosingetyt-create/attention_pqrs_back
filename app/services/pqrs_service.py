@@ -1,10 +1,13 @@
 """Servicio principal de PQRS."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, UploadFile, status
+from loguru import logger
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -50,7 +53,7 @@ from app.schemas.pqrs import (
     ProductoPQRSUpdate,
     SatisfaccionClienteUpsert,
 )
-from app.services import devolucion_service, email_service
+from app.services import devolucion_service, email_service, storage_service
 
 
 _RADICADO_SUFFIX = {
@@ -400,6 +403,104 @@ def _assert_cliente_usable_por_vendedor(db: Session, cliente: Cliente, vendedor:
 
 
 def create_pqrs(db: Session, data: PQRSCreate, creador: Usuario) -> PQRS:
+    pqrs = _nueva_pqrs(db, data, creador)
+    db.commit()
+    return _get_pqrs_or_404(db, pqrs.id, creador)
+
+
+@dataclass
+class FotoCreacion:
+    """Foto obligatoria enviada junto con la creación de la PQRS."""
+
+    producto_index: int
+    tipo: TipoEvidencia
+    file: UploadFile
+    content: bytes
+
+
+def validar_fotos_creacion(data: PQRSCreate, fotos: list[FotoCreacion]) -> None:
+    """Valida, antes de crear nada, que cada producto tenga sus fotos obligatorias."""
+    vistos: set[tuple[int, str]] = set()
+    for f in fotos:
+        if f.producto_index < 0 or f.producto_index >= len(data.productos):
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "Hay fotos asociadas a un producto que no existe.",
+            )
+        if f.tipo not in TIPOS_EVIDENCIA_REQUERIDOS:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Tipo de evidencia no válido.")
+        clave = (f.producto_index, f.tipo.value)
+        if clave in vistos:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "Se envió más de una foto del mismo tipo para un producto.",
+            )
+        vistos.add(clave)
+        _validar_foto_imagen(f.file.content_type, f.file.filename, estricto=True)
+
+    faltantes: list[str] = []
+    for idx, prod in enumerate(data.productos):
+        nombre = (prod.nombre_producto or "").strip() or f"Producto {idx + 1}"
+        for tipo_ev in TIPOS_EVIDENCIA_REQUERIDOS:
+            if (idx, tipo_ev.value) not in vistos:
+                faltantes.append(f"{nombre}: falta '{TIPOS_EVIDENCIA_LABELS[tipo_ev]}'")
+    if faltantes:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Cada producto requiere las 2 fotos obligatorias. " + "; ".join(faltantes),
+        )
+
+
+def create_pqrs_con_evidencias(
+    db: Session,
+    data: PQRSCreate,
+    fotos: list[FotoCreacion],
+    creador: Usuario,
+) -> PQRS:
+    """Crea la PQRS y sus fotos obligatorias como una sola operación.
+
+    Si alguna foto no se puede almacenar, se eliminan las que ya se guardaron
+    y no se crea la PQRS.
+    """
+    validar_fotos_creacion(data, fotos)
+
+    almacenadas: list[str] = []
+    try:
+        pqrs = _nueva_pqrs(db, data, creador)
+        for f in fotos:
+            prod = pqrs.productos[f.producto_index]
+            stored = storage_service.store_content(
+                f.content, f.file, folder=f"pqrs/{pqrs.id}/productos/{prod.id}"
+            )
+            almacenadas.append(stored.url)
+            db.add(
+                Evidencia(
+                    pqrs_id=pqrs.id,
+                    producto_pqrs_id=prod.id,
+                    tipo=f.tipo.value,
+                    titulo=TIPOS_EVIDENCIA_LABELS[f.tipo],
+                    archivo_url=stored.url,
+                    nombre_original=stored.original_name,
+                    content_type=stored.content_type,
+                )
+            )
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        for url in almacenadas:
+            storage_service.delete_stored(url)
+        if isinstance(e, HTTPException):
+            raise
+        logger.exception("Error guardando las fotos de la PQRS; se revirtió la creación.")
+        raise HTTPException(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "No se pudieron guardar las fotos; la PQRS no fue creada. Intenta de nuevo.",
+        ) from e
+    return _get_pqrs_or_404(db, pqrs.id, creador)
+
+
+def _nueva_pqrs(db: Session, data: PQRSCreate, creador: Usuario) -> PQRS:
+    """Agrega la PQRS a la sesión (flush, sin commit) y le asigna radicado."""
     cliente = db.get(Cliente, data.cliente_id)
     if not cliente:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Cliente no existe.")
@@ -443,8 +544,7 @@ def create_pqrs(db: Session, data: PQRSCreate, creador: Usuario) -> PQRS:
     db.add(pqrs)
     db.flush()
     pqrs.radicado = _generar_radicado(pqrs.id, pqrs.tipo)
-    db.commit()
-    return _get_pqrs_or_404(db, pqrs.id, creador)
+    return pqrs
 
 
 def _puede_editar_pqrs(db: Session, actor: Usuario | None) -> bool:
@@ -475,12 +575,25 @@ def _puede_subir_evidencia(
     return False
 
 
-def _validar_foto_imagen(content_type: str | None, nombre_original: str | None) -> None:
+def _validar_foto_imagen(
+    content_type: str | None,
+    nombre_original: str | None,
+    *,
+    estricto: bool = False,
+) -> None:
+    """Valida que sea imagen. En modo estricto exige además extensión de imagen."""
     ct = (content_type or "").lower()
-    if ct.startswith("image/"):
-        return
-    ext = (nombre_original or "").rsplit(".", 1)[-1].lower() if nombre_original else ""
-    if ext in {"jpg", "jpeg", "png", "gif", "webp"}:
+    ext = Path(nombre_original or "").suffix.lower()
+    es_ext_imagen = ext in storage_service.IMAGE_EXTENSIONS
+    if estricto:
+        if es_ext_imagen:
+            return
+        raise HTTPException(
+            status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            f"La foto '{nombre_original or ''}' debe ser una imagen "
+            "JPG, JPEG, PNG, GIF o WEBP.",
+        )
+    if ct.startswith("image/") or es_ext_imagen:
         return
     raise HTTPException(
         status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
