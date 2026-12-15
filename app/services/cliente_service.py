@@ -19,20 +19,23 @@ from app.schemas.cliente import ClienteCreate, ClienteUpdate
 
 
 def _filtro_vendedor_lista(actor: Usuario | None):
-    """Vendedor: clientes activos asignados a él o con al menos una PQRS suya."""
+    """Vendedor: clientes activos asignados o compartidos con él, o con al menos una PQRS suya."""
     if actor is None or actor.rol != RolUsuario.VENDEDOR.value:
         return None
     asignado = Cliente.vendedor_asignado_id == actor.id
+    compartido = Cliente.vendedores_compartidos.any(Usuario.id == actor.id)
     con_pqrs_propia = exists().where(
         and_(PQRS.cliente_id == Cliente.id, PQRS.vendedor_id == actor.id)
     )
-    return and_(Cliente.activo.is_(True), or_(asignado, con_pqrs_propia))
+    return and_(Cliente.activo.is_(True), or_(asignado, compartido, con_pqrs_propia))
 
 
 def _vendedor_puede_ver_cliente(db: Session, cliente: Cliente, actor: Usuario) -> bool:
     if not cliente.activo:
         return False
     if cliente.vendedor_asignado_id == actor.id:
+        return True
+    if any(u.id == actor.id for u in cliente.vendedores_compartidos):
         return True
     row = db.execute(
         select(PQRS.id)
@@ -57,6 +60,26 @@ def _resolver_sede_cliente(
     if resolved is not None:
         exigir_sede_activa(db, resolved)
     return resolved
+
+
+def _resolver_vendedores_compartidos(
+    db: Session, actor: Usuario, ids: list[int], asignado_id: int | None
+) -> list[Usuario]:
+    """Valida la lista de vendedores con los que se comparte el cliente."""
+    permission_service.exigir_permiso(db, actor, Permiso.CLIENTES_ASIGNAR_VENDEDOR)
+    vendedores: list[Usuario] = []
+    for vid in dict.fromkeys(ids):  # sin duplicados, conservando el orden
+        if vid == asignado_id:
+            continue  # el vendedor asignado ya tiene acceso
+        v = db.get(Usuario, vid)
+        if not v:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                f"El vendedor {vid} no existe o no es un vendedor activo.",
+            )
+        exigir_vendedor_en_alcance(actor, v)
+        vendedores.append(v)
+    return vendedores
 
 
 def list_clientes(
@@ -118,7 +141,8 @@ def create_cliente(db: Session, data: ClienteCreate, actor: Usuario) -> Cliente:
         raise HTTPException(status.HTTP_409_CONFLICT, "Ya existe un cliente con ese NIT.")
 
     payload = data.model_dump(
-        exclude={"vendedor_asignado_id", "sede_id"}, exclude_unset=False
+        exclude={"vendedor_asignado_id", "sede_id", "vendedores_compartidos_ids"},
+        exclude_unset=False,
     )
     vendedor_asignado_id: int | None = None
     vendedor: Usuario | None = None
@@ -146,6 +170,10 @@ def create_cliente(db: Session, data: ClienteCreate, actor: Usuario) -> Cliente:
         sede_id=sede_id,
         activo=True,
     )
+    if data.vendedores_compartidos_ids:
+        cliente.vendedores_compartidos = _resolver_vendedores_compartidos(
+            db, actor, data.vendedores_compartidos_ids, vendedor_asignado_id
+        )
     db.add(cliente)
     db.commit()
     db.refresh(cliente)
@@ -157,7 +185,7 @@ def update_cliente(db: Session, cliente_id: int, data: ClienteUpdate, actor: Usu
     changes = data.model_dump(exclude_unset=True)
 
     if actor.rol == RolUsuario.VENDEDOR.value:
-        for forbidden in ("activo", "vendedor_asignado_id", "sede_id"):
+        for forbidden in ("activo", "vendedor_asignado_id", "sede_id", "vendedores_compartidos_ids"):
             if forbidden in changes:
                 raise HTTPException(
                     status.HTTP_403_FORBIDDEN,
@@ -192,8 +220,18 @@ def update_cliente(db: Session, cliente_id: int, data: ClienteUpdate, actor: Usu
     if "sede_id" in changes and changes["sede_id"] is not None:
         exigir_sede_activa(db, changes["sede_id"])
 
+    compartidos_ids = changes.pop("vendedores_compartidos_ids", None)
     for k, v in changes.items():
         setattr(cliente, k, v)
+    if compartidos_ids is not None:
+        cliente.vendedores_compartidos = _resolver_vendedores_compartidos(
+            db, actor, compartidos_ids, cliente.vendedor_asignado_id
+        )
+    elif "vendedor_asignado_id" in changes:
+        # Si el nuevo asignado estaba en la lista de compartidos, ya no hace falta ahí.
+        cliente.vendedores_compartidos = [
+            u for u in cliente.vendedores_compartidos if u.id != cliente.vendedor_asignado_id
+        ]
     db.commit()
     db.refresh(cliente)
     return cliente

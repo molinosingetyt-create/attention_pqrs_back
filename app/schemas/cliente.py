@@ -29,6 +29,10 @@ class ClienteCreate(BaseModel):
         None,
         description="Sede del cliente. El administrador de sede usa la suya.",
     )
+    vendedores_compartidos_ids: list[int] | None = Field(
+        None,
+        description="Vendedores adicionales que también pueden ver el cliente y crearle PQRS.",
+    )
 
 
 class ClienteUpdate(BaseModel):
@@ -46,6 +50,10 @@ class ClienteUpdate(BaseModel):
         description="Reasignar vendedor responsable.",
     )
     sede_id: int | None = Field(None, description="Reasignar sede del cliente.")
+    vendedores_compartidos_ids: list[int] | None = Field(
+        None,
+        description="Reemplaza la lista de vendedores con los que se comparte el cliente.",
+    )
 
 
 class ClienteOut(ClienteBase):
@@ -53,4 +61,5 @@ class ClienteOut(ClienteBase):
     activo: bool = True
     vendedor_asignado_id: int | None = None
     sede_id: int | None = None
+    vendedores_compartidos_ids: list[int] = []
     model_config = ConfigDict(from_attributes=True)

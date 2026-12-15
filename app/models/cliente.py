@@ -1,7 +1,17 @@
-from sqlalchemy import Boolean, ForeignKey, Integer, String
+from sqlalchemy import Boolean, Column, ForeignKey, Integer, String, Table
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+
+
+# Vendedores adicionales con los que se comparte el cliente (además del asignado):
+# pueden verlo y crear PQRS para él.
+cliente_vendedores_compartidos = Table(
+    "cliente_vendedores_compartidos",
+    Base.metadata,
+    Column("cliente_id", ForeignKey("clientes.id", ondelete="CASCADE"), primary_key=True),
+    Column("usuario_id", ForeignKey("usuarios.id", ondelete="CASCADE"), primary_key=True, index=True),
+)
 
 
 class Cliente(Base):
@@ -28,3 +38,10 @@ class Cliente(Base):
         "Usuario", foreign_keys=[vendedor_asignado_id], back_populates="clientes_asignados"
     )
     sede = relationship("Sede", back_populates="clientes")
+    vendedores_compartidos = relationship(
+        "Usuario", secondary=cliente_vendedores_compartidos, lazy="selectin"
+    )
+
+    @property
+    def vendedores_compartidos_ids(self) -> list[int]:
+        return sorted(u.id for u in self.vendedores_compartidos)

@@ -387,6 +387,8 @@ def _assert_cliente_usable_por_vendedor(db: Session, cliente: Cliente, vendedor:
     ok = False
     if cliente.vendedor_asignado_id == vendedor.id:
         ok = True
+    elif any(u.id == vendedor.id for u in cliente.vendedores_compartidos):
+        ok = True
     else:
         row = db.execute(
             select(PQRS.id)
